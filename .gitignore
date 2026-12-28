@@ -1,0 +1,16 @@
+node_modules/
+out/
+dist/
+*.vsix
+.env
+.env.*
+!.env.example
+
+# Local AI models
+.ollama/
+models/
+
+# Editor and OS files
+.vscode-test/
+.DS_Store
+Thumbs.db
