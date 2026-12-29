@@ -1,26 +1,685 @@
-// The module 'vscode' contains the VS Code extensibility API
-// Import the module and reference it with the alias vscode in your code below
+
 import * as vscode from 'vscode';
-
-// This method is called when your extension is activated
-// Your extension is activated the very first time the command is executed
-export function activate(context: vscode.ExtensionContext) {
-
-	// Use the console to output diagnostic information (console.log) and errors (console.error)
-	// This line of code will only be executed once when your extension is activated
-	console.log('Congratulations, your extension "gitscribe" is now active!');
-
-	// The command has been defined in the package.json file
-	// Now provide the implementation of the command with registerCommand
-	// The commandId parameter must match the command field in package.json
-	const disposable = vscode.commands.registerCommand('gitscribe.helloWorld', () => {
-		// The code you place here will be executed every time your command is executed
-		// Display a message box to the user
-		vscode.window.showInformationMessage('Hello World from GitScribe!');
-	});
-
-	context.subscriptions.push(disposable);
+import { execFile } from 'child_process';
+interface GitRepository {
+    rootUri: vscode.Uri;
+    state: {
+        onDidChange: vscode.Event<void>;
+    };
 }
 
-// This method is called when your extension is deactivated
+interface GitApi {
+    repositories: GitRepository[];
+    onDidOpenRepository: vscode.Event<GitRepository>;
+    onDidCloseRepository: vscode.Event<GitRepository>;
+}
+
+interface GitExtensionExports {
+    getAPI(version: 1): GitApi;
+}
+
+interface GitChanges {
+    repository: string;
+    remote: string | null;
+    files: string[];
+    additions: number;
+    deletions: number;
+    diff: string;
+}
+
+function runGit(
+    args: string[],
+    cwd: string
+): Promise<string> {
+    return new Promise((resolve, reject) => {
+        execFile(
+            'git',
+            args,
+            {
+                cwd,
+                maxBuffer: 5 * 1024 * 1024,
+                windowsHide: true
+            },
+            (error, stdout, stderr) => {
+                if (error) {
+                    reject(new Error(stderr || error.message));
+                    return;
+                }
+
+                resolve(stdout);
+            }
+        );
+    });
+}
+
+function escapeHtml(value: string): string {
+    return value.replace(/[&<>"']/g, (character) => {
+        const entities: Record<string, string> = {
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;'
+        };
+
+        return entities[character];
+    });
+}
+
+export function activate(context: vscode.ExtensionContext) {
+    console.log('GitScribe is now active.');
+
+    const provider = new GitScribeProvider();
+
+    context.subscriptions.push(
+        vscode.window.registerWebviewViewProvider(
+            'gitscribe.mainView',
+            provider
+        )
+    );
+}
+
+class GitScribeProvider implements vscode.WebviewViewProvider {
+    private view?: vscode.WebviewView;
+
+    private currentChanges?: GitChanges;
+
+    private gitApi?: GitApi;
+
+    private viewSubscriptions: vscode.Disposable[] = [];
+
+    private repositoryListeners = new Map<
+       string,
+       vscode.Disposable
+     >();
+
+    resolveWebviewView(webviewView: vscode.WebviewView): void {
+        this.view = webviewView;
+
+        webviewView.webview.options = {
+            enableScripts: true
+        };
+
+        webviewView.onDidDispose(() => {
+    this.viewSubscriptions.forEach(item => item.dispose());
+    this.repositoryListeners.forEach(item => item.dispose());
+
+    this.viewSubscriptions = [];
+    this.repositoryListeners.clear(); 
+});
+
+        webviewView.webview.html = this.getHtml();
+
+        webviewView.webview.onDidReceiveMessage(async (message) => {
+            if (message.command === 'refresh') {
+                await this.refreshChanges();
+            }
+            if (message.command === 'cloneRepository') {
+             const repositoryUrl = await vscode.window.showInputBox({
+            title: 'Clone Git Repository',
+            prompt: 'Enter a Git repository URL',
+            placeHolder: 'https://github.com/username/repository.git',
+            ignoreFocusOut: true,
+            validateInput: (value) => {
+            const url = value.trim();
+
+            if (!url) {
+                return 'Repository URL is required.';
+            }
+
+            const validHttps = /^https:\/\/.+\/.+/i.test(url);
+            const validSsh = /^ssh:\/\/.+/i.test(url);
+            const validScp = /^git@[^:]+:.+\/.+/i.test(url);
+
+            if (!validHttps && !validSsh && !validScp) {
+                return 'Enter a valid HTTPS or SSH Git repository URL.';
+            }
+
+            return null;
+            }
+        });
+
+        if (!repositoryUrl) {
+            return;
+        }
+
+        try {
+            await vscode.commands.executeCommand(
+                'git.clone',
+                repositoryUrl.trim()
+            );
+        } catch (error) {
+            vscode.window.showErrorMessage(
+                `GitScribe: Clone failed: ${
+                    error instanceof Error ? error.message : String(error)
+                    }`
+                );
+            }
+            }   
+
+            if (message.command === 'selectMode') {
+                const modes: Record<string, string> = {
+                    basic: 'Basic Mode',
+                    local: 'Local AI (Ollama)',
+                    cloud: 'Cloud AI'
+                };
+
+                const selectedMode = modes[message.mode];
+
+                if (selectedMode) {
+                    vscode.window.showInformationMessage(
+                        `GitScribe mode selected: ${selectedMode}`
+                    );
+                }
+            }
+        });
+
+        void this.initializeGitMonitoring();
+        void this.refreshChanges();
+    }
+
+    private async initializeGitMonitoring(): Promise<void> {
+    const gitExtension =
+        vscode.extensions.getExtension<GitExtensionExports>('vscode.git');
+
+    if (!gitExtension) {
+        vscode.window.showWarningMessage(
+            'GitScribe: VS Code Git extension is unavailable.'
+        );
+        return;
+    }
+
+    try {
+        const exports = gitExtension.isActive
+            ? gitExtension.exports
+            : await gitExtension.activate();
+
+        this.gitApi = exports.getAPI(1);
+
+        for (const repository of this.gitApi.repositories) {
+            this.watchRepository(repository);
+        }
+
+        this.view?.webview.postMessage({
+            command: 'monitoringStatus',
+            active: true
+        });
+
+        // Detect repositories opened later.
+        this.viewSubscriptions.push(
+            this.gitApi.onDidOpenRepository((repository) => {
+                this.watchRepository(repository);
+                void this.refreshChanges();
+            })
+        );
+
+        // Stop watching repositories that are closed.
+        this.viewSubscriptions.push(
+            this.gitApi.onDidCloseRepository((repository) => {
+                const path = repository.rootUri.fsPath;
+                this.repositoryListeners.get(path)?.dispose();
+                this.repositoryListeners.delete(path);
+
+                void this.refreshChanges();
+            })
+        );
+
+    } catch (error) {
+        vscode.window.showErrorMessage(
+            `GitScribe Git monitoring failed: ${
+                error instanceof Error ? error.message : String(error)
+            }`
+        );
+    }
+}
+
+private watchRepository(repository: GitRepository): void {
+    const path = repository.rootUri.fsPath;
+
+    if (this.repositoryListeners.has(path)) {
+        return;
+    }
+
+    const listener = repository.state.onDidChange(() => {
+        void this.refreshChanges();
+    });
+
+    this.repositoryListeners.set(path, listener);
+}
+
+    private async refreshChanges(): Promise<void> {
+        if (!this.view) {
+            return;
+        }
+
+        const workspace = vscode.workspace.workspaceFolders?.[0];
+
+        if (!workspace) {
+            this.view.webview.postMessage({
+                command: 'updateStatus',
+                success: false,
+                message: 'No workspace folder is open.'
+            });
+            return;
+        }
+
+        try {
+            const root = await runGit(
+                ['rev-parse', '--show-toplevel'],
+                workspace.uri.fsPath
+            );
+
+            const repository = root.trim();
+            let remote: string | null = null;
+
+            try {
+                remote = (
+                    await runGit(
+                    ['remote', 'get-url', 'origin'],
+                    repository
+                    )
+                ).trim();
+            } catch {
+            // The repository may not have an origin remote.
+            remote = null;
+            }
+
+            const names = await runGit(
+                ['diff', '--cached', '--name-only'],
+                repository
+            );
+
+            const numstat = await runGit(
+                ['diff', '--cached', '--numstat'],
+                repository
+            );
+
+            const diff = await runGit(
+                ['diff', '--cached', '--no-ext-diff', '--unified=3'],
+                repository
+            );
+
+            const files = names
+                .split(/\r?\n/)
+                .filter(Boolean);
+
+            let additions = 0;
+            let deletions = 0;
+
+            for (const line of numstat.split(/\r?\n/)) {
+                if (!line.trim()) {
+                    continue;
+                }
+
+                const [added, removed] = line.split('\t');
+
+                if (added !== '-') {
+                    additions += Number(added) || 0;
+                }
+
+                if (removed !== '-') {
+                    deletions += Number(removed) || 0;
+                }
+            }
+
+            this.currentChanges = {
+                repository,
+                remote,
+                files,
+                additions,
+                deletions,
+                diff
+            };
+
+            this.view.webview.postMessage({
+                command: 'updateStatus',
+                success: true,
+                repository,
+                remote,
+                files,
+                additions,
+                deletions,
+                diffLength: diff.length
+            });
+
+        } catch {
+            this.currentChanges = undefined;
+
+            this.view.webview.postMessage({
+                command: 'updateStatus',
+                success: false,
+                message: 'No Git repository detected in this workspace.'
+            });
+        }
+    }
+
+    private getHtml(): string {
+        return /* html */ `
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport"
+                    content="width=device-width, initial-scale=1.0">
+
+                <meta http-equiv="Content-Security-Policy"
+                    content="default-src 'none';
+                    style-src 'unsafe-inline';
+                    script-src 'unsafe-inline';">
+
+                <title>GitScribe</title>
+
+                <style>
+                    * { box-sizing: border-box; }
+
+                    body {
+                        padding: 20px;
+                        color: var(--vscode-foreground);
+                        background: var(--vscode-sideBar-background);
+                        font-family: var(--vscode-font-family);
+                    }
+
+                    .header { margin-bottom: 28px; }
+
+                    .brand {
+                        font-size: 23px;
+                        font-weight: 700;
+                        letter-spacing: -0.8px;
+                    }
+
+                    .brand span {
+                        color: var(--vscode-textLink-foreground);
+                    }
+
+                    .subtitle {
+                        color: var(--vscode-descriptionForeground);
+                        font-size: 12px;
+                        margin-top: 6px;
+                    }
+
+                    .section { margin-bottom: 24px; }
+
+                    .section-title {
+                        font-size: 12px;
+                        font-weight: 600;
+                        margin-bottom: 10px;
+                        text-transform: uppercase;
+                        letter-spacing: 0.7px;
+                    }
+
+                    .panel {
+                        padding: 14px;
+                        border: 1px solid var(--vscode-panel-border);
+                        border-radius: 8px;
+                        background: var(--vscode-editor-background);
+                    }
+
+                    .status {
+                        display: flex;
+                        align-items: center;
+                        gap: 9px;
+                        font-size: 12px;
+                    }
+
+                    .dot {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 50%;
+                        background: #d6a64f;
+                        flex-shrink: 0;
+                    }
+
+                    .dot.active { background: #4caf50; }
+
+                    .description {
+                        color: var(--vscode-descriptionForeground);
+                        font-size: 12px;
+                        line-height: 1.6;
+                        margin-top: 10px;
+                    }
+
+                    .stats {
+                        display: flex;
+                        gap: 14px;
+                        margin-top: 12px;
+                        font-size: 12px;
+                    }
+
+                    .added { color: #4caf50; }
+                    .removed { color: #f14c4c; }
+
+                    .file-list {
+                        margin-top: 12px;
+                        padding-left: 17px;
+                        font-size: 12px;
+                        line-height: 1.8;
+                        overflow-wrap: anywhere;
+                    }
+
+                    select, button {
+                        width: 100%;
+                        padding: 9px;
+                        border-radius: 5px;
+                        font-family: inherit;
+                        font-size: 12px;
+                    }
+
+                    select {
+                        border: 1px solid var(--vscode-dropdown-border);
+                        color: var(--vscode-dropdown-foreground);
+                        background: var(--vscode-dropdown-background);
+                    }
+
+                    button {
+                        margin-top: 12px;
+                        border: none;
+                        color: var(--vscode-button-foreground);
+                        background: var(--vscode-button-background);
+                        font-weight: 600;
+                        cursor: pointer;
+                    }
+
+                    button:hover {
+                        background: var(--vscode-button-hoverBackground);
+                    }
+
+                    button:disabled {
+                        opacity: 0.5;
+                        cursor: not-allowed;
+                    }
+
+                    .footer {
+                        margin-top: 30px;
+                        text-align: center;
+                        color: var(--vscode-descriptionForeground);
+                        font-size: 11px;
+                    }
+                </style>
+            </head>
+
+            <body>
+                <div class="header">
+                    <div class="brand">Git<span>Scribe</span></div>
+                    <div class="subtitle">
+                        Evidence-grounded commit intelligence
+                    </div>
+                </div>
+
+                <div class="section">
+                    <div class="section-title">Workspace status</div>
+
+                    <div class="panel">
+                        <div class="status">
+                            <span class="dot" id="statusDot"></span>
+                            <strong id="statusText">Checking repository...</strong>
+                        </div>
+
+                        <div class="description">
+                            <strong>Local Repository</strong>
+                            <div id="repository">Detecting repository...</div>
+                        </div>
+
+                        <div class="description">
+                            <strong>Remote Origin</strong>
+                            <div id="remote">Detecting remote...</div>
+                        </div>
+
+                        <div id="changeStats"></div>
+                        <ul class="file-list" id="fileList"></ul>
+
+                        <button id="cloneButton">
+                             Clone Repository from URL
+                        </button>
+
+                        <button id="refreshButton">
+                            Refresh Changes
+                        </button>
+                    </div>
+                </div>
+
+                <div class="section">
+                    <div class="section-title">Mode selector</div>
+
+                    <select id="mode">
+                        <option value="basic">Basic Mode</option>
+                        <option value="local">Local AI (Ollama)</option>
+                        <option value="cloud">Cloud AI</option>
+                    </select>
+
+                    <div class="description">
+                        Choose how GitScribe will analyze your changes.
+                    </div>
+                </div>
+
+                <div class="section">
+                    <div class="section-title">Commit generation</div>
+
+                    <div class="panel">
+                        <div class="description">
+                            Your generated Conventional Commit message
+                            and changelog preview will appear here.
+                        </div>
+
+                        <button id="generateButton" disabled>
+                            Generate Commit Message
+                        </button>
+                    </div>
+                </div>
+
+                <div class="footer">
+                    GitScribe v0.0.1 · Built for developers
+                </div>
+
+                <script>
+                    const vscode = acquireVsCodeApi();
+
+                    const cloneButton = document.getElementById('cloneButton');
+
+                    cloneButton.addEventListener('click', () => {
+                    vscode.postMessage({
+                    command: 'cloneRepository'
+                     });
+                });
+
+                    const refreshButton =
+                        document.getElementById('refreshButton');
+
+                    refreshButton.addEventListener('click', () => {
+                        refreshButton.disabled = true;
+                        refreshButton.textContent = 'Refreshing...';
+
+                        vscode.postMessage({ command: 'refresh' });
+                    });
+
+                    document.getElementById('mode')
+                        .addEventListener('change', (event) => {
+                            vscode.postMessage({
+                                command: 'selectMode',
+                                mode: event.target.value
+                            });
+                        });
+
+                    window.addEventListener('message', (event) => {
+                        const data = event.data;
+
+                        if (data.command !== 'updateStatus') {
+                            return;
+                        }
+
+                        refreshButton.disabled = false;
+                        refreshButton.textContent = 'Refresh Changes';
+
+                        const dot = document.getElementById('statusDot');
+                        const statusText =
+                            document.getElementById('statusText');
+
+                        const repository =
+                            document.getElementById('repository');
+
+                        const stats =
+                            document.getElementById('changeStats');
+
+                        const fileList =
+                            document.getElementById('fileList');
+
+                        const generateButton =
+                            document.getElementById('generateButton');
+
+                        fileList.replaceChildren();
+                        stats.replaceChildren();
+
+                        if (!data.success) {
+                            dot.classList.remove('active');
+                            statusText.textContent = 'Git unavailable';
+                            repository.textContent = data.message;
+                            document.getElementById('remote').textContent = '';
+                            generateButton.disabled = true;
+                            return;
+                        }
+
+                        dot.classList.add('active');
+                        statusText.textContent = 'Git repository detected';
+
+                        repository.textContent = data.repository;
+
+                        const remote = document.getElementById('remote');
+
+                        remote.textContent = data.remote || 'No remote configured';
+
+                        const summary = document.createElement('div');
+                        summary.className = 'stats';
+
+                        const additions = document.createElement('span');
+                        additions.className = 'added';
+                        additions.textContent = '+' + data.additions;
+
+                        const deletions = document.createElement('span');
+                        deletions.className = 'removed';
+                        deletions.textContent = '-' + data.deletions;
+
+                        summary.append(additions, deletions);
+                        stats.appendChild(summary);
+
+                        if (data.files.length === 0) {
+                            repository.textContent +=
+                                ' · No staged changes.';
+
+                            generateButton.disabled = true;
+                        } else {
+                            for (const file of data.files) {
+                                const item = document.createElement('li');
+                                item.textContent = file;
+                                fileList.appendChild(item);
+                            }
+
+                            generateButton.disabled = false;
+                        }
+                    });
+                </script>
+            </body>
+            </html>
+        `;
+    }
+}
+
 export function deactivate() {}
