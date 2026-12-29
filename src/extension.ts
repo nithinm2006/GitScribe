@@ -84,6 +84,8 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
 
     private currentChanges?: GitChanges;
 
+    private selectedRepositoryPath?: string;
+
     private gitApi?: GitApi;
 
     private viewSubscriptions: vscode.Disposable[] = [];
@@ -111,6 +113,14 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
         webviewView.webview.html = this.getHtml();
 
         webviewView.webview.onDidReceiveMessage(async (message) => {
+            // The webview may finish loading after Git monitoring starts.
+            // Resend the repository list once its script is ready.
+            if (message.command === 'webviewReady') {
+                this.updateRepositoryList();
+                await this.refreshChanges();
+                return;
+            }
+
             if (message.command === 'refresh') {
                 await this.refreshChanges();
             }
@@ -157,6 +167,18 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
             }
             }   
 
+            if (message.command === 'selectRepository') {
+                const requestedPath = message.path;
+                const isOpenRepository = this.gitApi?.repositories.some(
+                    repository => repository.rootUri.fsPath === requestedPath
+                );
+
+                if (isOpenRepository) {
+                    this.selectedRepositoryPath = requestedPath;
+                    await this.refreshChanges();
+                }
+            }
+
             if (message.command === 'selectMode') {
                 const modes: Record<string, string> = {
                     basic: 'Basic Mode',
@@ -175,7 +197,33 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
         });
 
         void this.initializeGitMonitoring();
-        void this.refreshChanges();
+    }
+
+    private updateRepositoryList(): void {
+        if (!this.gitApi || !this.view) {
+            return;
+        }
+
+        const repositories = this.gitApi.repositories.map(repository => ({
+            path: repository.rootUri.fsPath,
+            name: repository.rootUri.fsPath.split(/[\\/]/).pop() ||
+                repository.rootUri.fsPath
+        }));
+
+        if (
+            !this.selectedRepositoryPath ||
+            !repositories.some(repository =>
+                repository.path === this.selectedRepositoryPath
+            )
+        ) {
+            this.selectedRepositoryPath = repositories[0]?.path;
+        }
+
+        this.view.webview.postMessage({
+            command: 'updateRepositories',
+            repositories,
+            selectedRepositoryPath: this.selectedRepositoryPath
+        });
     }
 
     private async initializeGitMonitoring(): Promise<void> {
@@ -195,6 +243,7 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
             : await gitExtension.activate();
 
         this.gitApi = exports.getAPI(1);
+        this.updateRepositoryList();
 
         for (const repository of this.gitApi.repositories) {
             this.watchRepository(repository);
@@ -209,6 +258,7 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
         this.viewSubscriptions.push(
             this.gitApi.onDidOpenRepository((repository) => {
                 this.watchRepository(repository);
+                this.updateRepositoryList();
                 void this.refreshChanges();
             })
         );
@@ -220,9 +270,16 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
                 this.repositoryListeners.get(path)?.dispose();
                 this.repositoryListeners.delete(path);
 
+                if (this.selectedRepositoryPath === path) {
+                    this.selectedRepositoryPath = undefined;
+                }
+
+                this.updateRepositoryList();
                 void this.refreshChanges();
             })
         );
+
+        await this.refreshChanges();
 
     } catch (error) {
         vscode.window.showErrorMessage(
@@ -241,7 +298,9 @@ private watchRepository(repository: GitRepository): void {
     }
 
     const listener = repository.state.onDidChange(() => {
-        void this.refreshChanges();
+        if (this.selectedRepositoryPath === path) {
+            void this.refreshChanges();
+        }
     });
 
     this.repositoryListeners.set(path, listener);
@@ -252,36 +311,40 @@ private watchRepository(repository: GitRepository): void {
             return;
         }
 
-        const workspace = vscode.workspace.workspaceFolders?.[0];
+        const repositories = this.gitApi?.repositories ?? [];
 
-        if (!workspace) {
+        if (repositories.length === 0) {
+            this.currentChanges = undefined;
             this.view.webview.postMessage({
                 command: 'updateStatus',
                 success: false,
-                message: 'No workspace folder is open.'
+                message: 'No Git repositories detected.'
             });
             return;
         }
 
-        try {
-            const root = await runGit(
-                ['rev-parse', '--show-toplevel'],
-                workspace.uri.fsPath
-            );
+        let selectedRepository = repositories.find(
+            repository =>
+                repository.rootUri.fsPath === this.selectedRepositoryPath
+        );
 
-            const repository = root.trim();
+        if (!selectedRepository) {
+            selectedRepository = repositories[0];
+            this.selectedRepositoryPath = selectedRepository.rootUri.fsPath;
+            this.updateRepositoryList();
+        }
+
+        const repository = selectedRepository.rootUri.fsPath;
+
+        try {
             let remote: string | null = null;
 
             try {
                 remote = (
-                    await runGit(
-                    ['remote', 'get-url', 'origin'],
-                    repository
-                    )
+                    await runGit(['remote', 'get-url', 'origin'], repository)
                 ).trim();
             } catch {
-            // The repository may not have an origin remote.
-            remote = null;
+                remote = null;
             }
 
             const names = await runGit(
@@ -299,10 +362,7 @@ private watchRepository(repository: GitRepository): void {
                 repository
             );
 
-            const files = names
-                .split(/\r?\n/)
-                .filter(Boolean);
-
+            const files = names.split(/\r?\n/).filter(Boolean);
             let additions = 0;
             let deletions = 0;
 
@@ -341,14 +401,12 @@ private watchRepository(repository: GitRepository): void {
                 deletions,
                 diffLength: diff.length
             });
-
         } catch {
             this.currentChanges = undefined;
-
             this.view.webview.postMessage({
                 command: 'updateStatus',
                 success: false,
-                message: 'No Git repository detected in this workspace.'
+                message: 'Unable to read changes from the selected repository.'
             });
         }
     }
@@ -515,6 +573,13 @@ private watchRepository(repository: GitRepository): void {
                         </div>
 
                         <div class="description">
+                            <strong>Select Repository</strong>
+                            <select id="repositorySelect">
+                                <option value="">No repositories detected</option>
+                            </select>
+                        </div>
+
+                        <div class="description">
                             <strong>Local Repository</strong>
                             <div id="repository">Detecting repository...</div>
                         </div>
@@ -599,8 +664,35 @@ private watchRepository(repository: GitRepository): void {
                             });
                         });
 
+                    const repositorySelect =
+                        document.getElementById('repositorySelect');
+
+                    repositorySelect.addEventListener('change', () => {
+                        vscode.postMessage({
+                            command: 'selectRepository',
+                            path: repositorySelect.value
+                        });
+                    });
+
                     window.addEventListener('message', (event) => {
                         const data = event.data;
+
+                        if (data.command === 'updateRepositories') {
+                            repositorySelect.replaceChildren();
+
+                            for (const repo of data.repositories) {
+                                const option = document.createElement('option');
+                                option.value = repo.path;
+                                option.textContent = repo.name;
+                                repositorySelect.appendChild(option);
+                            }
+
+                            repositorySelect.value =
+                                data.selectedRepositoryPath || '';
+                            repositorySelect.disabled =
+                                data.repositories.length <= 1;
+                            return;
+                        }
 
                         if (data.command !== 'updateStatus') {
                             return;
@@ -675,6 +767,9 @@ private watchRepository(repository: GitRepository): void {
                             generateButton.disabled = false;
                         }
                     });
+
+                    // Tell the extension that the webview can now receive messages.
+                    vscode.postMessage({ command: 'webviewReady' });
                 </script>
             </body>
             </html>
