@@ -66,6 +66,69 @@ function escapeHtml(value: string): string {
     });
 }
 
+
+interface BasicGenerationResult {
+    commitMessage: string;
+    changelog: string;
+    evidence: string[];
+}
+
+function generateBasicCommit(changes: GitChanges): BasicGenerationResult {
+    
+    const diff = changes.diff.toLowerCase();
+    const files = changes.files;
+    const onlyDocs = files.length > 0 && files.every(file =>
+        /\.(md|mdx|rst|txt)$/i.test(file) || /(^|\/)docs?\//i.test(file)
+    );
+    const onlyTests = files.length > 0 && files.every(file =>
+        /(^|\/)(__tests__|tests?|spec)\//i.test(file) ||
+        /\.(test|spec)\.[^.]+$/i.test(file)
+    );
+
+    let type = 'chore';
+    let summary = 'update staged changes';
+
+    if (onlyDocs) {
+        type = 'docs';
+        summary = 'update documentation';
+    } else if (onlyTests) {
+        type = 'test';
+        summary = 'update tests';
+    } else if (/\b(fix|bug|regression|error handling|crash)\b/.test(diff)) {
+        type = 'fix';
+        summary = 'address reported issue';
+    } else if (/\b(refactor|restructure|extract|simplify)\b/.test(diff)) {
+        type = 'refactor';
+        summary = 'refine implementation';
+    } else if (/\b(add|added|introduce|introduced|implement|implemented|create|created)\b/.test(diff)) {
+        type = 'feat';
+        summary = 'add functionality';
+    }
+
+    const commitMessage = `${type}: ${summary}`;
+
+    const changelogItems = files.slice(0, 12).map(file => `- Updated \`${file}\`.`);
+    if (files.length > 12) {
+        changelogItems.push(`- And ${files.length - 12} additional file(s).`);
+    }
+
+    const changelog = [
+        `### ${type === 'feat' ? 'Added' : type === 'fix' ? 'Fixed' : type === 'docs' ? 'Documentation' : type === 'test' ? 'Tests' : 'Changed'}`,
+        ...changelogItems
+    ].join('\n');
+
+    return {
+        commitMessage,
+        changelog,
+        evidence: [
+            `Analyzed ${files.length} staged file(s).`,
+            `Diff statistics: +${changes.additions} additions, -${changes.deletions} deletions.`,
+            'Commit type selected using conservative keyword and file-path rules.',
+            ...files.slice(0, 12)
+        ]
+    };
+}
+
 export function activate(context: vscode.ExtensionContext) {
     console.log('GitScribe is now active.');
 
@@ -85,6 +148,8 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
     private currentChanges?: GitChanges;
 
     private selectedRepositoryPath?: string;
+
+    private selectedMode = 'basic';
 
     private gitApi?: GitApi;
 
@@ -179,6 +244,49 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
                 }
             }
 
+            if (message.command === 'generateCommit') {
+                console.log('GitScribe: Generate command received');
+                console.log('[GitScribe] Generate command received');
+                console.log('[GitScribe] Selected mode:', this.selectedMode);
+                console.log('[GitScribe] Current changes:', this.currentChanges);
+                if (this.selectedMode !== 'basic') {
+                    vscode.window.showInformationMessage(
+                        'Local AI and Cloud AI generation are not available yet. Select Basic Mode.'
+                    );
+                    this.view?.webview.postMessage({
+                        command: 'generationError'
+                    });
+                    return;
+                }
+
+                if (!this.currentChanges || this.currentChanges.files.length === 0) {
+                    vscode.window.showWarningMessage(
+                        'GitScribe: Stage at least one change before generating a commit message.'
+                    );
+                    // Always release the webview button, even when there is
+                    // nothing staged to generate from.
+                    this.view?.webview.postMessage({
+                        command: 'generationError'
+                    });
+                    return;
+                }
+
+                try {
+                    const result = generateBasicCommit(this.currentChanges);
+                    this.view?.webview.postMessage({
+                        command: 'generationResult',
+                        ...result
+                    });
+                } catch (error) {
+                    vscode.window.showErrorMessage(
+                        `GitScribe generation failed: ${error instanceof Error ? error.message : String(error)}`
+                    );
+                    this.view?.webview.postMessage({
+                        command: 'generationError'
+                    });
+                }
+            }
+
             if (message.command === 'selectMode') {
                 const modes: Record<string, string> = {
                     basic: 'Basic Mode',
@@ -187,6 +295,9 @@ class GitScribeProvider implements vscode.WebviewViewProvider {
                 };
 
                 const selectedMode = modes[message.mode];
+                if (selectedMode) {
+                    this.selectedMode = message.mode;
+                }
 
                 if (selectedMode) {
                     vscode.window.showInformationMessage(
@@ -528,6 +639,19 @@ private watchRepository(repository: GitRepository): void {
                         background: var(--vscode-dropdown-background);
                     }
 
+                    textarea {
+                        width: 100%;
+                        margin-top: 6px;
+                        padding: 9px;
+                        resize: vertical;
+                        border: 1px solid var(--vscode-input-border);
+                        border-radius: 5px;
+                        color: var(--vscode-input-foreground);
+                        background: var(--vscode-input-background);
+                        font-family: var(--vscode-font-family);
+                        font-size: 12px;
+                    }
+
                     button {
                         margin-top: 12px;
                         border: none;
@@ -621,13 +745,24 @@ private watchRepository(repository: GitRepository): void {
 
                     <div class="panel">
                         <div class="description">
-                            Your generated Conventional Commit message
-                            and changelog preview will appear here.
+                            Generate a commit message from the staged diff.
+                            Review and edit the result before using it.
                         </div>
 
                         <button id="generateButton" disabled>
                             Generate Commit Message
                         </button>
+
+                        <div id="generationPanel" hidden>
+                            <div class="description"><strong>Commit message</strong></div>
+                            <textarea id="commitMessage" rows="3" spellcheck="false"></textarea>
+
+                            <div class="description"><strong>Changelog preview</strong></div>
+                            <textarea id="changelogPreview" rows="6" spellcheck="false"></textarea>
+
+                            <div class="description"><strong>Evidence</strong></div>
+                            <ul class="file-list" id="evidenceList"></ul>
+                        </div>
                     </div>
                 </div>
 
@@ -664,6 +799,15 @@ private watchRepository(repository: GitRepository): void {
                             });
                         });
 
+                    const generateButton =
+                        document.getElementById('generateButton');
+
+                    generateButton.addEventListener('click', () => {
+                        generateButton.disabled = true;
+                        generateButton.textContent = 'Generating...';
+                        vscode.postMessage({ command: 'generateCommit' });
+                    });
+
                     const repositorySelect =
                         document.getElementById('repositorySelect');
 
@@ -694,6 +838,34 @@ private watchRepository(repository: GitRepository): void {
                             return;
                         }
 
+                        if (data.command === 'generationError') {
+                            generateButton.disabled = false;
+                            generateButton.textContent = 'Generate Commit Message';
+                            return;
+                        }
+
+                        if (data.command === 'generationResult') {
+                            generateButton.disabled = false;
+                            generateButton.textContent = 'Regenerate';
+
+                            document.getElementById('generationPanel').hidden = false;
+                            document.getElementById('commitMessage').value =
+                                data.commitMessage;
+                            document.getElementById('changelogPreview').value =
+                                data.changelog;
+
+                            const evidenceList =
+                                document.getElementById('evidenceList');
+                            evidenceList.replaceChildren();
+
+                            for (const evidence of data.evidence) {
+                                const item = document.createElement('li');
+                                item.textContent = evidence;
+                                evidenceList.appendChild(item);
+                            }
+                            return;
+                        }
+
                         if (data.command !== 'updateStatus') {
                             return;
                         }
@@ -714,11 +886,11 @@ private watchRepository(repository: GitRepository): void {
                         const fileList =
                             document.getElementById('fileList');
 
-                        const generateButton =
-                            document.getElementById('generateButton');
 
                         fileList.replaceChildren();
                         stats.replaceChildren();
+                        document.getElementById('generationPanel').hidden = true;
+                        generateButton.textContent = 'Generate Commit Message';
 
                         if (!data.success) {
                             dot.classList.remove('active');
