@@ -73,61 +73,202 @@ interface BasicGenerationResult {
     evidence: string[];
 }
 
+
+
 function generateBasicCommit(changes: GitChanges): BasicGenerationResult {
-    
-    const diff = changes.diff.toLowerCase();
     const files = changes.files;
+    const diffLines = changes.diff.split(/\r?\n/);
+
+    const addedLines: string[] = [];
+    const removedLines: string[] = [];
+
+    for (const line of diffLines) {
+        if (line.startsWith('+++') || line.startsWith('---')) {
+            continue;
+        }
+
+        if (line.startsWith('+')) {
+            addedLines.push(line.slice(1).trim());
+        } else if (line.startsWith('-')) {
+            removedLines.push(line.slice(1).trim());
+        }
+    }
+
     const onlyDocs = files.length > 0 && files.every(file =>
-        /\.(md|mdx|rst|txt)$/i.test(file) || /(^|\/)docs?\//i.test(file)
+        /\.(md|mdx|rst|txt)$/i.test(file) ||
+        /(^|\/)docs?\//i.test(file)
     );
+
     const onlyTests = files.length > 0 && files.every(file =>
         /(^|\/)(__tests__|tests?|spec)\//i.test(file) ||
         /\.(test|spec)\.[^.]+$/i.test(file)
     );
 
+    const dependencyFiles = [
+        'package.json',
+        'package-lock.json',
+        'yarn.lock',
+        'pnpm-lock.yaml',
+        'requirements.txt',
+        'pyproject.toml',
+        'cargo.toml',
+        'cargo.lock'
+    ];
+
+    const hasDependencyChanges = files.some(file =>
+        dependencyFiles.includes(file.split(/[\\/]/).pop()?.toLowerCase() || '')
+    );
+
+    const configFiles = files.filter(file =>
+        /\.(json|ya?ml|toml|ini)$/i.test(file) ||
+        /(^|\/)(\.github|\.vscode)\//i.test(file)
+    );
+
+    // Detect newly introduced declarations.
+    const declarationPatterns = [
+        /^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/,
+        /^\s*(?:export\s+)?class\s+([A-Za-z_$][\w$]*)/,
+        /^\s*export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)/,
+        /^\s*interface\s+([A-Za-z_$][\w$]*)/,
+        /^\s*type\s+([A-Za-z_$][\w$]*)\s*=/
+    ];
+
+    const newDeclarations: string[] = [];
+
+    for (const line of addedLines) {
+        for (const pattern of declarationPatterns) {
+            const match = line.match(pattern);
+
+            if (match?.[1]) {
+                newDeclarations.push(match[1]);
+                break;
+            }
+        }
+    }
+
+    const uniqueDeclarations = [...new Set(newDeclarations)];
+
+    const hasNewFile = changes.diff.includes('--- /dev/null');
+    const hasDeletedFile = changes.diff.includes('+++ /dev/null');
+
     let type = 'chore';
     let summary = 'update staged changes';
+    let reason = 'General source changes detected.';
 
     if (onlyDocs) {
         type = 'docs';
         summary = 'update documentation';
+        reason = 'All staged files are documentation files.';
     } else if (onlyTests) {
         type = 'test';
         summary = 'update tests';
-    } else if (/\b(fix|bug|regression|error handling|crash)\b/.test(diff)) {
-        type = 'fix';
-        summary = 'address reported issue';
-    } else if (/\b(refactor|restructure|extract|simplify)\b/.test(diff)) {
-        type = 'refactor';
-        summary = 'refine implementation';
-    } else if (/\b(add|added|introduce|introduced|implement|implemented|create|created)\b/.test(diff)) {
+        reason = 'All staged files are test-related files.';
+    } else if (hasDependencyChanges) {
+        type = 'build';
+        summary = 'update project dependencies';
+        reason = 'Dependency manifest or lockfile changes detected.';
+    } else if (hasNewFile) {
         type = 'feat';
-        summary = 'add functionality';
+        summary = files.length === 1
+            ? `add ${files[0].split(/[\\/]/).pop()}`
+            : `add ${files.length} files`;
+        reason = 'A new file was detected in the staged diff.';
+    } else if (uniqueDeclarations.length > 0) {
+        type = 'feat';
+
+        const firstDeclaration = uniqueDeclarations[0];
+
+        summary = `add ${firstDeclaration}`;
+
+        if (uniqueDeclarations.length > 1) {
+            summary += ` and ${uniqueDeclarations.length - 1} more declaration(s)`;
+        }
+
+        reason = 'New function, class, interface, or exported declaration detected.';
+    } else if (hasDeletedFile) {
+        type = 'chore';
+        summary = 'remove staged file content';
+        reason = 'File deletion detected in the staged diff.';
+    } else if (configFiles.length === files.length && files.length > 0) {
+        type = 'chore';
+        summary = 'update configuration';
+        reason = 'Configuration file changes detected.';
+    } else {
+        const fileName = files.length === 1
+            ? files[0].split(/[\\/]/).pop() || 'source files'
+            : `${files.length} source files`;
+
+        summary = `update ${fileName}`;
     }
 
     const commitMessage = `${type}: ${summary}`;
 
-    const changelogItems = files.slice(0, 12).map(file => `- Updated \`${file}\`.`);
+    const changelogHeading =
+        type === 'feat' ? 'Added' :
+        type === 'fix' ? 'Fixed' :
+        type === 'docs' ? 'Documentation' :
+        type === 'test' ? 'Tests' :
+        type === 'build' ? 'Build and dependencies' :
+        'Changed';
+
+    const changelogItems = files.slice(0, 12).map(
+        file => `- Updated \`${file}\`.`
+    );
+
     if (files.length > 12) {
-        changelogItems.push(`- And ${files.length - 12} additional file(s).`);
+        changelogItems.push(
+            `- And ${files.length - 12} additional file(s).`
+        );
     }
 
     const changelog = [
-        `### ${type === 'feat' ? 'Added' : type === 'fix' ? 'Fixed' : type === 'docs' ? 'Documentation' : type === 'test' ? 'Tests' : 'Changed'}`,
+        `### ${changelogHeading}`,
         ...changelogItems
     ].join('\n');
+
+    const evidence = [
+        `Analyzed ${files.length} staged file(s).`,
+        `Diff statistics: +${changes.additions} additions, -${changes.deletions} deletions.`,
+        `Detected ${addedLines.length} added and ${removedLines.length} removed lines.`,
+        reason
+    ];
+
+    if (uniqueDeclarations.length > 0) {
+        evidence.push(
+            `New declarations: ${uniqueDeclarations.join(', ')}`
+        );
+    }
+
+    if (hasNewFile) {
+        evidence.push('New file creation detected.');
+    }
+
+    if (hasDeletedFile) {
+        evidence.push('File deletion detected.');
+    }
+
+    if (addedLines.length > 0) {
+        evidence.push(
+            `Added line example: ${addedLines[0].slice(0, 120)}`
+        );
+    }
+
+    if (removedLines.length > 0) {
+        evidence.push(
+            `Removed line example: ${removedLines[0].slice(0, 120)}`
+        );
+    }
+
+    evidence.push(...files.slice(0, 12));
 
     return {
         commitMessage,
         changelog,
-        evidence: [
-            `Analyzed ${files.length} staged file(s).`,
-            `Diff statistics: +${changes.additions} additions, -${changes.deletions} deletions.`,
-            'Commit type selected using conservative keyword and file-path rules.',
-            ...files.slice(0, 12)
-        ]
+        evidence
     };
 }
+
+
 
 export function activate(context: vscode.ExtensionContext) {
     console.log('GitScribe is now active.');
